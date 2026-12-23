@@ -2,6 +2,12 @@ package mod.orbes;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.MouseButtonEvent;
+import org.lwjgl.glfw.GLFW;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
@@ -57,6 +63,13 @@ public class OrbesHud implements ClientModInitializer {
     private long tiempoMs, ultimoTickMs, ultimoMensajeMs;
     private boolean visible = true;
     private int x = 4, y = 40;
+    private static final String[] TEMAS = {"Morado", "Cian", "Verde", "Dorado", "Rojo"};
+    private static final int[] COLORES = {0xC77DFF, 0x4CC9F0, 0x70E000, 0xFFC300, 0xFF5D73};
+    private static final String[] NOMBRES = {"Por minuto", "Por hora", "Por día", "Hoy", "Sesión"};
+    private final boolean[] ver = {true, true, true, true, true};
+    private int tema = 0, opacidad = 70;
+    private float escala = 1.0f;
+    private boolean borde = true, abrirEditor = false;
 
     @Override
     public void onInitializeClient() {
@@ -69,11 +82,23 @@ public class OrbesHud implements ClientModInitializer {
         // El tiempo de sesión solo avanza mientras estás en Gens
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
 
+        KeyMapping tecla = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                "Orbes HUD: editar panel", GLFW.GLFW_KEY_O, KeyMapping.Category.MISC));
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (tecla.consumeClick()) abrirEditor = true;
+            if (abrirEditor) { abrirEditor = false; mc.setScreen(new Editor()); }
+        });
+
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("orbeshud", "panel"),
-                (g, delta) -> dibujar(g));
+                (g, delta) -> {
+                    Minecraft mc = Minecraft.getInstance();
+                    if (visible && !mc.options.hideGui && !mc.getDebugOverlay().showDebugScreen()
+                            && !(mc.screen instanceof Editor)) dibujar(g);
+                });
 
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
                 literal("orbes")
+                        .then(literal("editar").executes(c -> { abrirEditor = true; return 1; }))
                         .then(literal("ocultar").executes(c -> { visible = !visible; guardar(); return 1; }))
                         .then(literal("reiniciar").executes(c -> { reiniciarSesion(); return 1; }))
                         .then(literal("reiniciarhoy").executes(c -> { hoy = 0; guardar(); return 1; }))
@@ -185,47 +210,165 @@ public class OrbesHud implements ClientModInitializer {
                 : String.format("%d:%02d", s / 60, s % 60);
     }
 
-    private void dibujar(GuiGraphics g) {
-        Minecraft mc = Minecraft.getInstance();
-        if (!visible || mc.options.hideGui || mc.getDebugOverlay().showDebugScreen()) return;
-        cambiarDia();
-        Font font = mc.font;
+    // Devuelve {ancho, alto} sin escalar
+    private int[] medidas(List<String[]> filas, Font font) {
+        int ancho = 110;
+        for (String[] f : filas) {
+            ancho = Math.max(ancho, font.width(f[0]) + font.width(f[1]) + 24);
+        }
+        return new int[] {ancho, 22 + filas.size() * 11 + 3};
+    }
 
-        boolean recibido = !recientes.isEmpty();
+    // Cada fila es {etiqueta, valor}; sin valor es una línea de aviso
+    private List<String[]> filas() {
         List<String[]> filas = new ArrayList<>();
-        if (!recibido) {
-            filas.add(new String[] {"Esperando el primer mensaje de ORBES...", "", ""});
-            filas.add(new String[] {"Llega uno por minuto estando en Gens.", "", ""});
-        } else {
-            double pm = porMinuto();
-            filas.add(new String[] {"Por minuto: ", formato(pm), ""});
-            filas.add(new String[] {"Por hora: ", formato(pm * 60), ""});
-            filas.add(new String[] {"Por día: ", formato(pm * 1440), ""});
-            if (hoy > 0) filas.add(new String[] {"Hoy: ", formato(hoy), ""});
-            filas.add(new String[] {"Sesión: ", formato(sesion), " en " + duracion(tiempoMs)});
-            long sinDatos = System.currentTimeMillis() - ultimoMensajeMs;
-            if (sinDatos >= 90_000) {
-                filas.add(new String[] {"", "", "Sin datos nuevos desde hace " + duracion(sinDatos)});
-            }
+        if (recientes.isEmpty()) {
+            filas.add(new String[] {"Esperando el primer mensaje...", ""});
+            filas.add(new String[] {"Llega uno por minuto en Gens.", ""});
+            return filas;
+        }
+        double pm = porMinuto();
+        String[] valores = {formato(pm), formato(pm * 60), formato(pm * 1440), formato(hoy), formato(sesion)};
+        for (int i = 0; i < 5; i++) {
+            if (ver[i]) filas.add(new String[] {NOMBRES[i], valores[i]});
+        }
+        if (ver[4]) filas.add(new String[] {"Tiempo", duracion(tiempoMs)});
+        long sinDatos = System.currentTimeMillis() - ultimoMensajeMs;
+        if (sinDatos >= 90_000) filas.add(new String[] {"Sin datos hace " + duracion(sinDatos), ""});
+        return filas;
+    }
+
+    private void dibujar(GuiGraphics g) {
+        cambiarDia();
+        Font font = Minecraft.getInstance().font;
+        List<String[]> filas = filas();
+        int[] m = medidas(filas, font);
+        int ancho = m[0], alto = m[1];
+        int color = 0xFF000000 | COLORES[tema];
+        int fondo = (opacidad * 255 / 100) << 24 | 0x12101A;
+
+        // Que nunca quede fuera de la pantalla
+        int px = Math.max(0, Math.min(x, g.guiWidth() - (int) (ancho * escala)));
+        int py = Math.max(0, Math.min(y, g.guiHeight() - (int) (alto * escala)));
+
+        g.pose().pushMatrix();
+        g.pose().translate(px, py);
+        g.pose().scale(escala, escala);
+
+        // Fondo con esquinas recortadas
+        g.fill(1, 0, ancho - 1, 1, fondo);
+        g.fill(0, 1, ancho, alto - 1, fondo);
+        g.fill(1, alto - 1, ancho - 1, alto, fondo);
+        g.fill(1, 1, ancho - 1, 17, 0x30000000 | COLORES[tema]);
+        g.fill(6, 17, ancho - 6, 18, color);
+        if (borde) {
+            g.fill(1, 0, ancho - 1, 1, color);
+            g.fill(1, alto - 1, ancho - 1, alto, color);
+            g.fill(0, 1, 1, alto - 1, color);
+            g.fill(ancho - 1, 1, ancho, alto - 1, color);
+        }
+        g.drawString(font, "✦ ORBES", 7, 5, color, true);
+
+        int fy = 22;
+        for (String[] f : filas) {
+            g.drawString(font, f[0], 7, fy, 0xFFB8B5C4, true);
+            if (!f[1].isEmpty()) g.drawString(font, f[1], ancho - 7 - font.width(f[1]), fy, color, true);
+            fy += 11;
+        }
+        g.pose().popMatrix();
+    }
+
+    private class Editor extends Screen {
+        private boolean arrastrando;
+        private double difX, difY;
+
+        Editor() {
+            super(Component.literal("Editar Orbes HUD"));
         }
 
-        int ancho = font.width("Orbes");
-        for (String[] f : filas) ancho = Math.max(ancho, font.width(f[0] + f[1] + f[2]));
-        int alto = 14 + filas.size() * 10 + 2;
+        @Override
+        protected void init() {
+            int bx = width - 126, by = 24;
+            boton(bx, by, "Color: " + TEMAS[tema], () -> tema = (tema + 1) % TEMAS.length);
+            boton(bx, by += 18, "Fondo: " + opacidad + "%", () -> opacidad = opacidad >= 100 ? 0 : opacidad + 10);
+            boton(bx, by += 18, "Tamaño: " + Math.round(escala * 100) + "%",
+                    () -> escala = escala >= 2.0f ? 0.5f : Math.round(escala * 10 + 1) / 10f);
+            boton(bx, by += 18, "Borde: " + (borde ? "sí" : "no"), () -> borde = !borde);
+            for (int i = 0; i < 5; i++) {
+                int n = i;
+                boton(bx, by += 18, NOMBRES[i] + ": " + (ver[i] ? "sí" : "no"), () -> ver[n] = !ver[n]);
+            }
+            boton(bx, by += 18, visible ? "Panel: visible" : "Panel: oculto", () -> visible = !visible);
+            boton(bx, by += 18, "Restablecer posición", () -> { x = 4; y = 40; });
+            boton(bx, by += 18, "Listo", this::onClose);
+        }
 
-        g.fill(x, y, x + ancho + 10, y + alto, 0x80302040);
-        g.fill(x, y, x + ancho + 10, y + 12, 0x80804090);
-        g.fill(x, y, x + 2, y + alto, 0xFFD080FF);
-        g.drawString(font, "Orbes", x + 6, y + 2, 0xFFFF55FF, true);
+        private void boton(int bx, int by, String texto, Runnable accion) {
+            addRenderableWidget(Button.builder(Component.literal(texto), b -> {
+                accion.run();
+                guardar();
+                if (minecraft.screen == this) rebuildWidgets();
+            }).bounds(bx, by, 120, 16).build());
+        }
 
-        int fy = y + 14;
-        for (String[] f : filas) {
-            int fx = x + 6;
-            g.drawString(font, f[0], fx, fy, recibido ? 0xFFE0E0E0 : 0xFFAAAAAA, true);
-            fx += font.width(f[0]);
-            g.drawString(font, f[1], fx, fy, 0xFFFF55FF, true);
-            g.drawString(font, f[2], fx + font.width(f[1]), fy, 0xFF888888, true);
-            fy += 10;
+        @Override
+        public void renderBackground(GuiGraphics g, int mouseX, int mouseY, float delta) {
+            g.fill(0, 0, width, height, 0x60000000);
+        }
+
+        @Override
+        public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
+            dibujar(g);
+            super.render(g, mouseX, mouseY, delta);
+            g.drawString(font, "Arrastra el panel con el mouse. La rueda cambia el tamaño.",
+                    6, height - 12, 0xFFFFFFFF, true);
+        }
+
+        @Override
+        public boolean mouseClicked(MouseButtonEvent e, boolean doble) {
+            if (super.mouseClicked(e, doble)) return true;
+            int[] m = medidas(filas(), font);
+            int px = Math.max(0, Math.min(x, width - (int) (m[0] * escala)));
+            int py = Math.max(0, Math.min(y, height - (int) (m[1] * escala)));
+            if (e.button() == 0 && e.x() >= px && e.x() <= px + m[0] * escala
+                    && e.y() >= py && e.y() <= py + m[1] * escala) {
+                arrastrando = true;
+                difX = e.x() - px;
+                difY = e.y() - py;
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public boolean mouseDragged(MouseButtonEvent e, double dx, double dy) {
+            if (!arrastrando) return super.mouseDragged(e, dx, dy);
+            x = Math.max(0, (int) (e.x() - difX));
+            y = Math.max(0, (int) (e.y() - difY));
+            return true;
+        }
+
+        @Override
+        public boolean mouseReleased(MouseButtonEvent e) {
+            if (arrastrando) {
+                arrastrando = false;
+                guardar();
+                return true;
+            }
+            return super.mouseReleased(e);
+        }
+
+        @Override
+        public boolean mouseScrolled(double mx, double my, double sx, double sy) {
+            escala = Math.max(5, Math.min(20, Math.round(escala * 10) + (int) Math.signum(sy))) / 10f;
+            guardar();
+            rebuildWidgets();
+            return true;
+        }
+
+        @Override
+        public boolean isPauseScreen() {
+            return false;
         }
     }
 
@@ -237,6 +380,12 @@ public class OrbesHud implements ClientModInitializer {
             x = Integer.parseInt(p.getProperty("x", "4"));
             y = Integer.parseInt(p.getProperty("y", "40"));
             visible = Boolean.parseBoolean(p.getProperty("visible", "true"));
+            tema = Math.floorMod(Integer.parseInt(p.getProperty("tema", "0")), TEMAS.length);
+            opacidad = Integer.parseInt(p.getProperty("opacidad", "70"));
+            escala = Float.parseFloat(p.getProperty("escala", "1.0"));
+            borde = Boolean.parseBoolean(p.getProperty("borde", "true"));
+            String filasVisibles = p.getProperty("filas", "11111");
+            for (int i = 0; i < 5 && i < filasVisibles.length(); i++) ver[i] = filasVisibles.charAt(i) == '1';
             if (fecha.equals(p.getProperty("fecha"))) hoy = Double.parseDouble(p.getProperty("hoy", "0"));
         } catch (IOException | NumberFormatException e) {
             System.err.println("[OrbesHud] No se pudo leer la config: " + e.getMessage());
@@ -249,6 +398,13 @@ public class OrbesHud implements ClientModInitializer {
         p.setProperty("y", String.valueOf(y));
         p.setProperty("visible", String.valueOf(visible));
         p.setProperty("fecha", fecha);
+        p.setProperty("tema", String.valueOf(tema));
+        p.setProperty("opacidad", String.valueOf(opacidad));
+        p.setProperty("escala", String.valueOf(escala));
+        p.setProperty("borde", String.valueOf(borde));
+        StringBuilder filasVisibles = new StringBuilder();
+        for (boolean b : ver) filasVisibles.append(b ? '1' : '0');
+        p.setProperty("filas", filasVisibles.toString());
         p.setProperty("hoy", String.valueOf(hoy));
         try (Writer w = Files.newBufferedWriter(archivo)) {
             p.store(w, "Orbes HUD");
