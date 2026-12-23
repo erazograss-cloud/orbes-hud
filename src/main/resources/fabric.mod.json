@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "orbeshud",
+  "version": "1.0.0",
+  "name": "Orbes HUD",
+  "description": "Calcula los Orbes ganados por minuto, hora, dia y sesion.",
+  "environment": "client",
+  "entrypoints": { "client": ["mod.orbes.OrbesHud"] },
+  "depends": { "fabricloader": ">=0.18.1", "minecraft": "1.21.11", "java": ">=21", "fabric-api": "*" }
+}
