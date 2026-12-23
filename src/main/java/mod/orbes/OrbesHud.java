@@ -5,7 +5,6 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
-import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
@@ -13,16 +12,23 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.scores.DisplaySlot;
+import net.minecraft.world.scores.Objective;
 
 import java.io.IOException;
 import java.io.Reader;
 import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.LocalDate;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 import java.util.Properties;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -31,20 +37,25 @@ import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.arg
 import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
 
 public class OrbesHud implements ClientModInitializer {
-    // "ORBES | ¡Has ganado + 229,82B Orbes en los últimos 60 segundos!"
-    private static final Pattern MENSAJE = Pattern.compile(
-            "^[^\\p{L}\\p{N}]*orbes\\b.*?ganado\\D*?(\\d[\\d.,]*)\\s*([a-z]{0,2})\\s*orbes",
-            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.DOTALL);
+    private static final String NUM = "(\\d[\\d.,]*)\\s*(qa|qi|sx|sp|oc|no|dc|[kmbtq])?";
+    // Solo líneas del servidor que empiezan por "ORBES |", "ORBES »" u "ORBES:"
+    private static final Pattern PREFIJO = Pattern.compile(
+            "^[^\\p{L}\\p{N}]*orbes\\s*[|»:]", Pattern.CASE_INSENSITIVE);
+    private static final Pattern GANADOS = Pattern.compile(
+            NUM + "\\s*[◆✦★]?\\s*orbes", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BONUS = Pattern.compile(
+            "\\(\\s*\\+?\\s*" + NUM + "\\s*(?:de\\s+)?bonus", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SEGUNDOS = Pattern.compile("(\\d+)\\s*segundos", Pattern.CASE_INSENSITIVE);
     // Cada sufijo vale 1000 veces el anterior
     private static final List<String> SUFIJOS =
             List.of("", "k", "m", "b", "t", "q", "qi", "sx", "sp", "oc", "no", "dc");
 
     private final Path archivo = FabricLoader.getInstance().getConfigDir().resolve("orbeshud.properties");
-    private double porMinuto, hoy, sesion;
-    private String fecha = LocalDate.now().toString();
-    private long inicio = System.currentTimeMillis(), ultimoVisto = 0;
-    private String servidor;
-    private boolean recibido = false, visible = true;
+    private double hoy, sesion;
+    private final Deque<Double> recientes = new ArrayDeque<>(); // por minuto, últimos 5 mensajes
+    private String fecha = claveDia(), ultimaLinea = "";
+    private long tiempoMs, ultimoTickMs, ultimoMensajeMs;
+    private boolean visible = true;
     private int x = 4, y = 40;
 
     @Override
@@ -55,18 +66,8 @@ public class OrbesHud implements ClientModInitializer {
             if (!overlay) leer(mensaje.getString());
         });
 
-        // La sesión solo se reinicia si cambias de servidor o estuviste fuera más de 30 s,
-        // así no se borra al pasar del lobby a Gens.
-        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
-            String actual = client.getCurrentServer() == null ? "local" : client.getCurrentServer().ip;
-            if (!Objects.equals(actual, servidor) || System.currentTimeMillis() - ultimoVisto > 30_000) {
-                reiniciarSesion();
-            }
-            servidor = actual;
-        });
-        ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (client.level != null) ultimoVisto = System.currentTimeMillis();
-        });
+        // El tiempo de sesión solo avanza mientras estás en Gens
+        ClientTickEvents.END_CLIENT_TICK.register(this::tick);
 
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("orbeshud", "panel"),
                 (g, delta) -> dibujar(g));
@@ -88,17 +89,61 @@ public class OrbesHud implements ClientModInitializer {
     }
 
     private void leer(String texto) {
-        Matcher m = MENSAJE.matcher(texto.replaceAll("§.", ""));
-        if (!m.find()) return;
-        int nivel = SUFIJOS.indexOf(m.group(2).toLowerCase(Locale.ROOT));
-        if (nivel < 0) return;
-        double cantidad = numero(m.group(1), nivel > 0) * Math.pow(1000, nivel);
+        String linea = texto.replaceAll("§.", "").trim();
+        if (!PREFIJO.matcher(linea).find()) return;
+        double cantidad = extraer(GANADOS, linea);
+        if (cantidad <= 0) return;
+        cantidad += extraer(BONUS, linea);
+
+        long ahora = System.currentTimeMillis();
+        // El mismo mensaje repetido en menos de 45 s no se cuenta dos veces
+        if (linea.equals(ultimaLinea) && ahora - ultimoMensajeMs < 45_000) return;
+        ultimaLinea = linea;
+
+        Matcher m = SEGUNDOS.matcher(linea);
+        int seg = m.find() ? Integer.parseInt(m.group(1)) : 60;
+        if (seg <= 0 || seg > 3600) seg = 60;
+
+        if (recientes.isEmpty()) tiempoMs = Math.max(tiempoMs, seg * 1000L);
+        recientes.addLast(cantidad * 60.0 / seg);
+        while (recientes.size() > 5) recientes.removeFirst();
+
         cambiarDia();
-        porMinuto = cantidad;
         hoy += cantidad;
         sesion += cantidad;
-        recibido = true;
+        ultimoMensajeMs = ahora;
         guardar();
+    }
+
+    private static double extraer(Pattern patron, String linea) {
+        Matcher m = patron.matcher(linea);
+        if (!m.find()) return 0;
+        String sufijo = m.group(2) == null ? "" : m.group(2).toLowerCase(Locale.ROOT);
+        if (sufijo.equals("qa")) sufijo = "q";
+        int nivel = SUFIJOS.indexOf(sufijo);
+        return numero(m.group(1), nivel > 0) * Math.pow(1000, nivel);
+    }
+
+    private double porMinuto() {
+        return recientes.stream().mapToDouble(Double::doubleValue).average().orElse(0);
+    }
+
+    private void tick(Minecraft mc) {
+        boolean enGens = false;
+        if (mc.level != null) {
+            Objective o = mc.level.getScoreboard().getDisplayObjective(DisplaySlot.SIDEBAR);
+            enGens = o != null && o.getDisplayName().getString().toUpperCase(Locale.ROOT).contains("GENS");
+        }
+        long ahora = System.currentTimeMillis();
+        if (enGens && !recientes.isEmpty() && ultimoTickMs > 0) {
+            tiempoMs += Math.max(0, Math.min(ahora - ultimoTickMs, 1000));
+        }
+        ultimoTickMs = enGens ? ahora : 0;
+    }
+
+    // El día cambia a las 21:00 de Madrid
+    private static String claveDia() {
+        return ZonedDateTime.now(ZoneId.of("Europe/Madrid")).minusHours(21).toLocalDate().toString();
     }
 
     // Acepta 229.82 y 229,82, y también separadores de miles
@@ -117,19 +162,27 @@ public class OrbesHud implements ClientModInitializer {
     private static String formato(double v) {
         int nivel = 0;
         while (v >= 999.995 && nivel < SUFIJOS.size() - 1) { v /= 1000; nivel++; }
-        return String.format(Locale.US, "%.2f%s", v, SUFIJOS.get(nivel));
+        return BigDecimal.valueOf(v).setScale(2, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()
+                + SUFIJOS.get(nivel);
     }
 
     private void reiniciarSesion() {
+        recientes.clear();
         sesion = 0;
-        porMinuto = 0;
-        recibido = false;
-        inicio = System.currentTimeMillis();
+        tiempoMs = 0;
+        ultimoMensajeMs = 0;
     }
 
     private void cambiarDia() {
-        String ahora = LocalDate.now().toString();
+        String ahora = claveDia();
         if (!ahora.equals(fecha)) { fecha = ahora; hoy = 0; }
+    }
+
+    private static String duracion(long ms) {
+        long s = Math.max(0, ms / 1000);
+        return s >= 3600
+                ? String.format("%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+                : String.format("%d:%02d", s / 60, s % 60);
     }
 
     private void dibujar(GuiGraphics g) {
@@ -138,27 +191,27 @@ public class OrbesHud implements ClientModInitializer {
         cambiarDia();
         Font font = mc.font;
 
-        String[][] filas;
+        boolean recibido = !recientes.isEmpty();
+        List<String[]> filas = new ArrayList<>();
         if (!recibido) {
-            filas = new String[][] {
-                    {"Esperando el primer mensaje de ORBES...", "", ""},
-                    {"Llega uno por minuto estando en Gens.", "", ""}};
+            filas.add(new String[] {"Esperando el primer mensaje de ORBES...", "", ""});
+            filas.add(new String[] {"Llega uno por minuto estando en Gens.", "", ""});
         } else {
-            long s = (System.currentTimeMillis() - inicio) / 1000;
-            String tiempo = s >= 3600
-                    ? String.format("%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
-                    : String.format("%d:%02d", s / 60, s % 60);
-            filas = new String[][] {
-                    {"Por minuto: ", formato(porMinuto), ""},
-                    {"Por hora: ", formato(porMinuto * 60), ""},
-                    {"Por día: ", formato(porMinuto * 1440), ""},
-                    {"Hoy: ", formato(hoy), ""},
-                    {"Sesión: ", formato(sesion), " en " + tiempo}};
+            double pm = porMinuto();
+            filas.add(new String[] {"Por minuto: ", formato(pm), ""});
+            filas.add(new String[] {"Por hora: ", formato(pm * 60), ""});
+            filas.add(new String[] {"Por día: ", formato(pm * 1440), ""});
+            if (hoy > 0) filas.add(new String[] {"Hoy: ", formato(hoy), ""});
+            filas.add(new String[] {"Sesión: ", formato(sesion), " en " + duracion(tiempoMs)});
+            long sinDatos = System.currentTimeMillis() - ultimoMensajeMs;
+            if (sinDatos >= 90_000) {
+                filas.add(new String[] {"", "", "Sin datos nuevos desde hace " + duracion(sinDatos)});
+            }
         }
 
         int ancho = font.width("Orbes");
         for (String[] f : filas) ancho = Math.max(ancho, font.width(f[0] + f[1] + f[2]));
-        int alto = 14 + filas.length * 10 + 2;
+        int alto = 14 + filas.size() * 10 + 2;
 
         g.fill(x, y, x + ancho + 10, y + alto, 0x80302040);
         g.fill(x, y, x + ancho + 10, y + 12, 0x80804090);
